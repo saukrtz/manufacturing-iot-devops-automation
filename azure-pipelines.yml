@@ -1,0 +1,74 @@
+trigger:
+- main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+- group: iot-pipeline-vars
+- name: pythonVersion
+  value: '3.11'
+- name: imageRepository
+  value: 'manufacturing-iot-etl'
+
+stages:
+- stage: Build_and_Test
+  displayName: '🧪 CI: Build and Test'
+  jobs:
+  - job: Test
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '$(pythonVersion)'
+      displayName: 'Set Python to $(pythonVersion)'
+
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-cov
+      displayName: 'Install dependencies'
+
+    - script: |
+        pytest tests/ --doctest-modules --junitxml=junit/test-results.xml --cov=src --cov-report=xml
+      displayName: 'Execute Pytest'
+
+    - task: PublishTestResults@2
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFiles: '**/test-*.xml'
+        testRunTitle: 'IoT ETL Unit Tests'
+
+- stage: Containerization
+  displayName: '🐳 CD: Build and Push'
+  dependsOn: Build_and_Test
+  condition: succeeded()
+  jobs:
+  - job: BuildPush
+    steps:
+    - task: Docker@2
+      displayName: 'Build and Push to ACR'
+      inputs:
+        command: buildAndPush
+        repository: $(imageRepository)
+        dockerfile: '$(Build.SourcesDirectory)/Dockerfile'
+        containerRegistry: 'iot-acr-svc'
+        tags: |
+          $(Build.BuildId)
+          latest
+
+- stage: Deployment
+  displayName: '☸️ CD: Deploy to AKS'
+  dependsOn: Containerization
+  condition: succeeded()
+  jobs:
+  - job: Deploy
+    steps:
+    - task: KubernetesManifest@0
+      displayName: 'Deploy to AKS Cluster'
+      inputs:
+        action: deploy
+        manifests: |
+          $(Build.SourcesDirectory)/k8s/deployment.yml
+        containers: |
+          $(containerRegistry)/$(imageRepository):$(Build.BuildId)
+        kubernetesServiceConnection: 'iot-aks-svc'
